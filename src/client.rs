@@ -95,6 +95,17 @@ impl HttpPost for ReqwestHttp {
 }
 
 #[derive(Deserialize)]
+struct EmbeddingsResponse {
+    data: Vec<EmbeddingRow>,
+}
+
+#[derive(Deserialize)]
+struct EmbeddingRow {
+    index: usize,
+    embedding: Vec<f32>,
+}
+
+#[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<Choice>,
 }
@@ -139,6 +150,33 @@ impl<H: HttpPost> ChatClient<H> {
     #[must_use]
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Embed a batch of texts (`/embeddings`, OpenAI-compatible; Ollama
+    /// serves embedding models the same way). Returns one vector per input,
+    /// in input order.
+    pub fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, ClientError> {
+        let body = serde_json::json!({
+            "model": self.model,
+            "input": texts,
+        });
+        let url = format!("{}/embeddings", self.base_url);
+        let (status, text) = self.http.post(&url, &body)?;
+        if status != 200 {
+            return Err(ClientError::Status { status, body: text });
+        }
+        let parsed: EmbeddingsResponse =
+            serde_json::from_str(&text).map_err(|e| ClientError::Parse(e.to_string()))?;
+        if parsed.data.len() != texts.len() {
+            return Err(ClientError::Parse(format!(
+                "expected {} embeddings, got {}",
+                texts.len(),
+                parsed.data.len()
+            )));
+        }
+        let mut rows: Vec<EmbeddingRow> = parsed.data;
+        rows.sort_by_key(|r| r.index);
+        Ok(rows.into_iter().map(|r| r.embedding).collect())
     }
 
     /// One chat turn at temperature 0; returns the assistant text.
