@@ -65,9 +65,11 @@ pub struct ReqwestHttp {
 impl ReqwestHttp {
     #[must_use]
     pub fn new(api_key: Option<String>) -> Self {
+        // local models can take minutes on a large batch
+        let timeout = std::time::Duration::from_mins(5);
         Self {
             client: reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(300))
+                .timeout(timeout)
                 .build()
                 .expect("client builds"),
             api_key,
