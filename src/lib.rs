@@ -4,6 +4,7 @@
 //! interpretation gets its own layer with its own provenance labels, and the
 //! deterministic recipe layer (ocel-transform) acts on the attributes.
 
+pub mod aliases;
 pub mod annotate;
 pub mod client;
 pub mod task;

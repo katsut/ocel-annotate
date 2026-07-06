@@ -61,6 +61,26 @@ that remainder is the human's review queue.
 `embedding:<model>` / `llm:<model>`), and the report counts per stage — you
 always see how much the cheap stages actually covered.
 
+## Identity resolution: `ocel-aliases`
+
+A second binary proposes "these object ids probably name the same entity"
+groups — and never merges anything itself:
+
+```sh
+ocel-aliases propose --in fd.sqlite --type user --out user-aliases.json
+# review the file: set "approved": true, adjust "canonical", delete bad groups
+ocel-aliases table --in user-aliases.json --out apply-aliases.json
+ocel-transform --in fd.sqlite --recipe apply-aliases.json --out fd.merged.sqlite
+```
+
+Candidates come from token-normalized id equality (`renovate[bot]` ≡
+`bot:renovate`), Jaro-Winkler name similarity, and — with `--embed` and an
+embedding model — cosine similarity of the ids. Every group carries its
+evidence, the canonical id is pre-filled with the busiest member, and only
+human-approved groups reach the `mapObjectIds` recipe. Expect false
+positives by design: surfacing `@AlexChalk ~ @alexchandel` for a human to
+reject is the review working, not failing.
+
 ## Design rules
 
 - **Local first**: the endpoint is OpenAI-compatible and defaults to
