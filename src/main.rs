@@ -89,13 +89,19 @@ fn run(cli: &Cli) -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|(label, n)| format!("{label} x{n}"))
         .collect();
+    let stages: Vec<String> = report
+        .stage_counts
+        .iter()
+        .map(|(by, n)| format!("{by} x{n}"))
+        .collect();
     eprintln!(
-        "annotated {} of {} targeted events ({} from cache, {} left unlabeled): {}",
+        "annotated {} of {} targeted events ({} from cache, {} left unlabeled): {} — decided by {}",
         report.labeled,
         report.targeted,
         report.cache_hits,
         report.unlabeled,
-        counts.join(", ")
+        counts.join(", "),
+        stages.join(", ")
     );
     ocel::io::write_path(&annotated, &cli.out)?;
     eprintln!("wrote {}", cli.out.display());

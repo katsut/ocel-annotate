@@ -30,19 +30,36 @@ a recipe step like `{"dropEventsWhere": {"eventType": "comment", "attr":
 as any hand-written rule, so swapping rules for a model changes nothing
 downstream.
 
-## Two backends
+## The cascade
 
-- **`"method": "chat"`** (default): prompted batches against a chat model.
-  Flexible, but every batch costs a full generation — fine for thousands of
-  texts, not for bulk runs.
-- **`"method": "embedding"`**: nearest labeled example by embedding
-  similarity. Provide `examples` (a few prototype texts per label) and an
-  optional `minSimilarity` (default 0.7); texts below the threshold stay
-  unlabeled. One cheap vector call per batch — hundreds of texts classify in
-  seconds, and **correcting a mistake means adding the misclassified text as
-  an example of the right label**: the fix is data, not a prompt tweak.
+`stages` is an ordered list; each stage classifies only what every earlier
+stage left unlabeled, and whatever survives the last stage stays unlabeled —
+that remainder is the human's review queue.
+
+```json
+"stages": ["rules", "embedding"],
+"patterns": { "social": ["(?i)^thanks[!. ]*$"] },
+"examples": { "social": ["thanks a lot"], "substantive": ["here is a stack trace"] }
+```
+
+- **`"rules"`**: curated regexes per label — exact, local, free. A text
+  matching patterns of two different labels is ambiguous and falls through
+  to the next stage instead of guessing.
+- **`"chat"`** (the default single stage): prompted batches against a chat
+  model. Flexible, but every batch costs a full generation — fine for
+  thousands of texts, not for bulk runs. Needs `instruction`.
+- **`"embedding"`**: nearest labeled example by embedding similarity.
+  Provide `examples` (a few prototype texts per label) and an optional
+  `minSimilarity` (default 0.7); texts below the threshold stay unlabeled.
+  One cheap vector call per batch — hundreds of texts classify in seconds,
+  and **correcting a mistake means adding the misclassified text as an
+  example of the right label**: the fix is data, not a prompt tweak.
   Any embedding model served by the endpoint works (e.g. `bge-m3` on Ollama
   for multilingual text).
+
+`<writeAttr>By` records which stage decided each event (`rules` /
+`embedding:<model>` / `llm:<model>`), and the report counts per stage — you
+always see how much the cheap stages actually covered.
 
 ## Design rules
 
@@ -55,8 +72,9 @@ downstream.
 - **Unlabeled stays safe**: unparseable or off-label answers leave events
   without the attribute (counted in the report), so recipes that drop on an
   explicit label never delete unreviewed events.
-- **Content-hash cache**: `sha256(model, instruction, text) → label` next to
-  the task file; re-runs and incremental syncs only pay for new texts.
+- **Content-hash cache**: `sha256(model, task context, text) → label +
+  deciding stage` next to the task file; re-runs and incremental syncs only
+  pay for new texts, and editing any stage's config invalidates precisely.
 - Temperature 0, batched requests, one retry per batch.
 
 Env: `OCEL_LLM_MODEL` (required) · `OCEL_LLM_BASE_URL` (optional) ·

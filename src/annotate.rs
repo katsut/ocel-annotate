@@ -16,14 +16,33 @@ pub enum AnnotateError {
     #[error("task {0:?} has no labels")]
     NoLabels(String),
 
-    #[error("task {0:?}: the chat method needs an `instruction`")]
+    #[error("task {0:?} has no stages")]
+    NoStages(String),
+
+    #[error("task {0:?} lists the same stage twice")]
+    DuplicateStage(String),
+
+    #[error("task {0:?}: the chat stage needs an `instruction`")]
     MissingInstruction(String),
 
-    #[error("task {0:?}: the embedding method needs non-empty `examples`")]
+    #[error("task {0:?}: the embedding stage needs non-empty `examples`")]
     MissingExamples(String),
+
+    #[error("task {0:?}: the rules stage needs non-empty `patterns`")]
+    MissingPatterns(String),
 
     #[error("task {task:?}: example label {label:?} is not in `labels`")]
     UnknownExampleLabel { task: String, label: String },
+
+    #[error("task {task:?}: pattern label {label:?} is not in `labels`")]
+    UnknownPatternLabel { task: String, label: String },
+
+    #[error("task {task:?}: bad pattern {pattern:?}: {source}")]
+    BadPattern {
+        task: String,
+        pattern: String,
+        source: regex::Error,
+    },
 
     #[error(transparent)]
     Client(#[from] ClientError),
@@ -42,17 +61,28 @@ pub struct AnnotateReport {
     pub labeled: usize,
     /// Distinct texts answered from the cache.
     pub cache_hits: usize,
-    /// Events left without a label (parse failures, off-label answers).
+    /// Events left without a label after every stage — the human's queue.
     pub unlabeled: usize,
     /// Events per label.
     pub label_counts: BTreeMap<String, usize>,
+    /// Events per deciding stage (`rules` / `embedding:<model>` /
+    /// `llm:<model>`), cache answers included under their original stage.
+    pub stage_counts: BTreeMap<String, usize>,
 }
 
-/// Content-addressed label cache: sha256(model, instruction, text) → label.
+/// A resolved label and the stage that decided it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheEntry {
+    pub label: String,
+    /// Provenance tag: `rules`, `embedding:<model>`, or `llm:<model>`.
+    pub by: String,
+}
+
+/// Content-addressed label cache: sha256(model, task context, text) → entry.
 /// Re-runs and incremental syncs only pay for new texts.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Cache {
-    pub labels: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, CacheEntry>,
 }
 
 fn cache_key(model: &str, instruction: &str, text: &str) -> String {
@@ -120,16 +150,26 @@ fn parse_answers(raw: &str, labels: &[String]) -> Vec<(usize, String)> {
 }
 
 /// The cache context: everything besides the text that determines a label.
-/// Changing the instruction or the example set invalidates old entries.
+/// Changing any stage, pattern, instruction, or example invalidates old
+/// entries.
 fn task_context(task: &Task) -> String {
-    match task.method {
-        Method::Chat => format!("chat\u{0}{}", task.instruction.as_deref().unwrap_or("")),
-        Method::Embedding => format!(
-            "embedding\u{0}{}\u{0}{}",
-            serde_json::to_string(&task.examples).unwrap_or_default(),
-            task.min_similarity.unwrap_or(DEFAULT_MIN_SIMILARITY)
-        ),
-    }
+    let stages: Vec<String> = task
+        .stages
+        .iter()
+        .map(|stage| match stage {
+            Method::Rules => format!(
+                "rules\u{0}{}",
+                serde_json::to_string(&task.patterns).unwrap_or_default()
+            ),
+            Method::Chat => format!("chat\u{0}{}", task.instruction.as_deref().unwrap_or("")),
+            Method::Embedding => format!(
+                "embedding\u{0}{}\u{0}{}",
+                serde_json::to_string(&task.examples).unwrap_or_default(),
+                task.min_similarity.unwrap_or(DEFAULT_MIN_SIMILARITY)
+            ),
+        })
+        .collect();
+    stages.join("\u{1}")
 }
 
 /// Below this cosine similarity to the nearest example, a text stays
@@ -140,26 +180,57 @@ fn validate(task: &Task) -> Result<(), AnnotateError> {
     if task.labels.is_empty() {
         return Err(AnnotateError::NoLabels(task.name.clone()));
     }
-    match task.method {
-        Method::Chat if task.instruction.is_none() => {
-            Err(AnnotateError::MissingInstruction(task.name.clone()))
+    if task.stages.is_empty() {
+        return Err(AnnotateError::NoStages(task.name.clone()));
+    }
+    let mut seen: Vec<Method> = Vec::new();
+    for &stage in &task.stages {
+        if seen.contains(&stage) {
+            return Err(AnnotateError::DuplicateStage(task.name.clone()));
         }
-        Method::Embedding => {
-            if task.examples.values().all(Vec::is_empty) {
-                return Err(AnnotateError::MissingExamples(task.name.clone()));
-            }
-            for label in task.examples.keys() {
-                if !task.labels.contains(label) {
-                    return Err(AnnotateError::UnknownExampleLabel {
-                        task: task.name.clone(),
-                        label: label.clone(),
-                    });
+        seen.push(stage);
+        match stage {
+            Method::Chat => {
+                if task.instruction.is_none() {
+                    return Err(AnnotateError::MissingInstruction(task.name.clone()));
                 }
             }
-            Ok(())
+            Method::Embedding => {
+                if task.examples.values().all(Vec::is_empty) {
+                    return Err(AnnotateError::MissingExamples(task.name.clone()));
+                }
+                for label in task.examples.keys() {
+                    if !task.labels.contains(label) {
+                        return Err(AnnotateError::UnknownExampleLabel {
+                            task: task.name.clone(),
+                            label: label.clone(),
+                        });
+                    }
+                }
+            }
+            Method::Rules => {
+                if task.patterns.values().all(Vec::is_empty) {
+                    return Err(AnnotateError::MissingPatterns(task.name.clone()));
+                }
+                for (label, patterns) in &task.patterns {
+                    if !task.labels.contains(label) {
+                        return Err(AnnotateError::UnknownPatternLabel {
+                            task: task.name.clone(),
+                            label: label.clone(),
+                        });
+                    }
+                    for pattern in patterns {
+                        regex::Regex::new(pattern).map_err(|source| AnnotateError::BadPattern {
+                            task: task.name.clone(),
+                            pattern: pattern.clone(),
+                            source,
+                        })?;
+                    }
+                }
+            }
         }
-        Method::Chat => Ok(()),
     }
+    Ok(())
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -173,17 +244,57 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Rules stage: a text matching patterns of exactly one label gets it;
+/// matching several different labels is ambiguous and falls through.
+fn resolve_rules(
+    task: &Task,
+    texts: &[String],
+    pending: &[usize],
+    labels: &mut [Option<CacheEntry>],
+) {
+    let compiled: Vec<(&str, regex::Regex)> = task
+        .patterns
+        .iter()
+        .flat_map(|(label, patterns)| {
+            patterns.iter().map(move |pattern| {
+                let regex = regex::Regex::new(pattern).expect("validated");
+                (label.as_str(), regex)
+            })
+        })
+        .collect();
+    for &index in pending {
+        let mut matched: Option<&str> = None;
+        let mut ambiguous = false;
+        for (label, regex) in &compiled {
+            if regex.is_match(&texts[index]) {
+                if matched.is_some_and(|m| m != *label) {
+                    ambiguous = true;
+                    break;
+                }
+                matched = Some(label);
+            }
+        }
+        if let (Some(label), false) = (matched, ambiguous) {
+            labels[index] = Some(CacheEntry {
+                label: label.to_owned(),
+                by: "rules".to_owned(),
+            });
+        }
+    }
+}
+
 /// Chat backend: prompted batches, one retry, off-label answers dropped.
 fn resolve_chat<H: HttpPost>(
     task: &Task,
     client: &ChatClient<H>,
     texts: &[String],
     pending: &[usize],
-    labels: &mut [Option<String>],
+    labels: &mut [Option<CacheEntry>],
     batch_size: usize,
     progress: &mut impl FnMut(usize, usize),
 ) -> Result<(), AnnotateError> {
     let system = system_prompt(task);
+    let by = format!("llm:{}", client.model());
     let total_batches = pending.len().div_ceil(batch_size.max(1));
     for (batch_number, chunk) in pending.chunks(batch_size.max(1)).enumerate() {
         let batch: Vec<(usize, &str)> = chunk.iter().map(|&i| (i, texts[i].as_str())).collect();
@@ -198,7 +309,10 @@ fn resolve_chat<H: HttpPost>(
         }
         for (index, label) in answers {
             if index < labels.len() && labels[index].is_none() {
-                labels[index] = Some(label);
+                labels[index] = Some(CacheEntry {
+                    label,
+                    by: by.clone(),
+                });
             }
         }
         progress(batch_number + 1, total_batches);
@@ -213,7 +327,7 @@ fn resolve_embedding<H: HttpPost>(
     client: &ChatClient<H>,
     texts: &[String],
     pending: &[usize],
-    labels: &mut [Option<String>],
+    labels: &mut [Option<CacheEntry>],
     batch_size: usize,
     progress: &mut impl FnMut(usize, usize),
 ) -> Result<(), AnnotateError> {
@@ -230,6 +344,7 @@ fn resolve_embedding<H: HttpPost>(
     }
     let prototypes = client.embed(&example_texts)?;
     let threshold = task.min_similarity.unwrap_or(DEFAULT_MIN_SIMILARITY);
+    let by = format!("embedding:{}", client.model());
 
     let total_batches = pending.len().div_ceil(batch_size.max(1));
     for (batch_number, chunk) in pending.chunks(batch_size.max(1)).enumerate() {
@@ -243,7 +358,10 @@ fn resolve_embedding<H: HttpPost>(
                 .max_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((similarity, p)) = best {
                 if similarity >= threshold {
-                    labels[index] = Some(example_labels[p].to_owned());
+                    labels[index] = Some(CacheEntry {
+                        label: example_labels[p].to_owned(),
+                        by: by.clone(),
+                    });
                 }
             }
         }
@@ -275,9 +393,10 @@ fn collect_texts(task: &Task, log: &Ocel) -> (Vec<String>, HashMap<String, usize
     (texts, text_index, targeted)
 }
 
-/// Classify every distinct target text (cache first, then the configured
-/// backend) and write `writeAttr` / `writeAttrBy` onto the matching events.
-/// `progress` is called after each batch with (done, total) batches.
+/// Classify every distinct target text (cache first, then each cascade stage
+/// on whatever the previous stages left) and write `writeAttr` /
+/// `writeAttrBy` onto the matching events. `progress` is called after each
+/// batch with (done, total) batches of the current stage.
 pub fn annotate<H: HttpPost>(
     task: &Task,
     client: &ChatClient<H>,
@@ -289,57 +408,57 @@ pub fn annotate<H: HttpPost>(
     validate(task)?;
     let (texts, text_index, targeted) = collect_texts(task, &log);
 
-    // resolve labels: cache first, then the backend in batches
+    // resolve labels: cache first, then the cascade
     let context = task_context(task);
-    let mut labels: Vec<Option<String>> = vec![None; texts.len()];
+    let mut labels: Vec<Option<CacheEntry>> = vec![None; texts.len()];
     let mut cache_hits = 0usize;
-    let mut pending: Vec<usize> = Vec::new();
     for (index, text) in texts.iter().enumerate() {
         let key = cache_key(client.model(), &context, text);
-        if let Some(label) = cache.labels.get(&key) {
-            labels[index] = Some(label.clone());
+        if let Some(entry) = cache.labels.get(&key) {
+            labels[index] = Some(entry.clone());
             cache_hits += 1;
-        } else {
-            pending.push(index);
         }
     }
 
-    match task.method {
-        Method::Chat => resolve_chat(
-            task,
-            client,
-            &texts,
-            &pending,
-            &mut labels,
-            batch_size,
-            &mut progress,
-        )?,
-        Method::Embedding => resolve_embedding(
-            task,
-            client,
-            &texts,
-            &pending,
-            &mut labels,
-            batch_size,
-            &mut progress,
-        )?,
+    for stage in &task.stages {
+        let pending: Vec<usize> = (0..texts.len()).filter(|&i| labels[i].is_none()).collect();
+        if pending.is_empty() {
+            break;
+        }
+        match stage {
+            Method::Rules => resolve_rules(task, &texts, &pending, &mut labels),
+            Method::Chat => resolve_chat(
+                task,
+                client,
+                &texts,
+                &pending,
+                &mut labels,
+                batch_size,
+                &mut progress,
+            )?,
+            Method::Embedding => resolve_embedding(
+                task,
+                client,
+                &texts,
+                &pending,
+                &mut labels,
+                batch_size,
+                &mut progress,
+            )?,
+        }
     }
-    for &index in &pending {
-        if let Some(label) = &labels[index] {
+    for (index, entry) in labels.iter().enumerate() {
+        if let Some(entry) = entry {
             let key = cache_key(client.model(), &context, &texts[index]);
-            cache.labels.insert(key, label.clone());
+            cache.labels.entry(key).or_insert_with(|| entry.clone());
         }
     }
 
     // write attributes through the staging gate
-    let method_tag = match task.method {
-        Method::Chat => "llm",
-        Method::Embedding => "embedding",
-    };
-    let provenance = format!("{method_tag}:{}", client.model());
     let mut labeled = 0usize;
     let mut unlabeled = 0usize;
     let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stage_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut staging = StagingLog::from_ocel(log);
     staging.map_events(|event| {
         if event.event_type != task.target.event_type {
@@ -354,15 +473,16 @@ pub fn annotate<H: HttpPost>(
         };
         let text = value.to_text();
         match text_index.get(&text).and_then(|&i| labels[i].clone()) {
-            Some(label) => {
+            Some(entry) => {
                 labeled += 1;
-                *label_counts.entry(label.clone()).or_insert(0) += 1;
+                *label_counts.entry(entry.label.clone()).or_insert(0) += 1;
+                *stage_counts.entry(entry.by.clone()).or_insert(0) += 1;
                 event
                     .attributes
-                    .push((task.write_attr.clone(), AttrValue::String(label)));
+                    .push((task.write_attr.clone(), AttrValue::String(entry.label)));
                 event.attributes.push((
                     format!("{}By", task.write_attr),
-                    AttrValue::String(provenance.clone()),
+                    AttrValue::String(entry.by),
                 ));
             }
             None => unlabeled += 1,
@@ -378,6 +498,7 @@ pub fn annotate<H: HttpPost>(
             cache_hits,
             unlabeled,
             label_counts,
+            stage_counts,
         },
     ))
 }
