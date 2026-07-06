@@ -1,0 +1,48 @@
+[package]
+name = "ocel-annotate"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/katsut/ocel-annotate"
+documentation = "https://docs.rs/ocel-annotate"
+readme = "README.md"
+description = "LLM-assisted annotation for OCEL 2.0 logs: classify events into attributes (with provenance) that recipes can filter on"
+keywords = ["ocel", "process-mining", "llm", "event-log", "annotation"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "ocel-annotate"
+path = "src/main.rs"
+
+[dependencies]
+ocel = "0.1.5"
+ocel-etl = "0.1.3"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
