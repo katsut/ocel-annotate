@@ -13,33 +13,46 @@ pub struct Task {
     pub target: Target,
     /// The closed label set the model must choose from.
     pub labels: Vec<String>,
-    /// How texts are classified.
-    #[serde(default)]
-    pub method: Method,
-    /// Chat method: domain instruction prepended to every batch.
+    /// The cascade: each stage classifies only the texts every earlier stage
+    /// left unlabeled. Whatever survives the last stage stays unlabeled —
+    /// that remainder is the human's queue.
+    #[serde(default = "default_stages")]
+    pub stages: Vec<Method>,
+    /// Rules stage: label → regexes. A text matching patterns of exactly one
+    /// label gets it; matching two different labels is ambiguous and falls
+    /// through to the next stage.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub patterns: BTreeMap<String, Vec<String>>,
+    /// Chat stage: domain instruction prepended to every batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instruction: Option<String>,
-    /// Embedding method: labeled prototype texts. Classification picks the
+    /// Embedding stage: labeled prototype texts. Classification picks the
     /// label of the most similar example — correcting a mistake means adding
     /// the misclassified text as an example of the right label.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub examples: BTreeMap<String, Vec<String>>,
-    /// Embedding method: below this cosine similarity the event stays
+    /// Embedding stage: below this cosine similarity the event stays
     /// unlabeled (safe side).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_similarity: Option<f32>,
     /// Attribute written onto classified events; `<writeAttr>By` carries the
-    /// provenance (`llm:<model>` / `embedding:<model>`).
+    /// provenance of the stage that decided (`rules` / `embedding:<model>` /
+    /// `llm:<model>`).
     pub write_attr: String,
 }
 
-/// The classification backend.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_stages() -> Vec<Method> {
+    vec![Method::Chat]
+}
+
+/// One classification stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Method {
+    /// Curated regexes — exact, local, free. The high-precision bulk.
+    Rules,
     /// Prompted chat completions — flexible, but each batch costs a full
     /// LLM generation; fine for thousands of texts, not for millions.
-    #[default]
     Chat,
     /// Nearest labeled example by embedding similarity — one cheap vector
     /// call per batch of texts, built for bulk runs.

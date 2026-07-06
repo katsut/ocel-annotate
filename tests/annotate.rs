@@ -205,7 +205,7 @@ fn embedding_task() -> Task {
           "name": "substance-emb",
           "target": { "eventType": "comment", "attr": "body" },
           "labels": ["substantive", "social"],
-          "method": "embedding",
+          "stages": ["embedding"],
           "examples": {
             "social": ["thanks!", "thanks a lot"],
             "substantive": ["here is a stack trace", "the flag breaks on symlinks"]
@@ -275,6 +275,107 @@ fn embedding_mode_below_threshold_stays_unlabeled() {
     .into_iter()
     .collect();
     let client = ChatClient::new(&Orthogonal, "http://fake/v1", "embed-model");
+    let mut cache = Cache::default();
+    let (_, report) = annotate(&task, &client, &mut cache, sample(), 64, |_, _| {}).unwrap();
+    assert_eq!(report.labeled, 0);
+    assert_eq!(report.unlabeled, 3);
+}
+
+/// A transport that must never be reached — rules are local.
+struct NeverCalled;
+
+impl HttpPost for &NeverCalled {
+    fn post(&self, _url: &str, _body: &serde_json::Value) -> Result<(u16, String), ClientError> {
+        panic!("the rules stage must not call the network");
+    }
+}
+
+fn rules_task(stages: &str) -> Task {
+    serde_json::from_str(&format!(
+        r#"{{
+          "name": "substance-rules",
+          "target": {{ "eventType": "comment", "attr": "body" }},
+          "labels": ["substantive", "social"],
+          "stages": {stages},
+          "patterns": {{ "social": ["(?i)^thanks[!. ]*$"] }},
+          "examples": {{
+            "social": ["thanks a lot"],
+            "substantive": ["here is a stack trace", "the flag breaks on symlinks"]
+          }},
+          "writeAttr": "substance"
+        }}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn rules_stage_is_local_and_exact() {
+    let client = ChatClient::new(&NeverCalled, "http://fake/v1", "unused-model");
+    let mut cache = Cache::default();
+    let (log, report) = annotate(
+        &rules_task(r#"["rules"]"#),
+        &client,
+        &mut cache,
+        sample(),
+        64,
+        |_, _| {},
+    )
+    .unwrap();
+
+    // "thanks!" x2 matched; the stack trace stays for a human
+    assert_eq!(report.labeled, 2);
+    assert_eq!(report.unlabeled, 1);
+    assert_eq!(report.stage_counts.get("rules"), Some(&2));
+    let e1 = log.events.iter().find(|e| e.id == "e1").unwrap();
+    let by = e1
+        .attributes
+        .iter()
+        .find(|a| a.name == "substanceBy")
+        .unwrap();
+    assert_eq!(by.value, AttrValue::String("rules".into()));
+}
+
+#[test]
+fn cascade_hands_the_remainder_to_the_next_stage() {
+    let client = ChatClient::new(&FakeEmbedder, "http://fake/v1", "embed-model");
+    let mut cache = Cache::default();
+    let (log, report) = annotate(
+        &rules_task(r#"["rules", "embedding"]"#),
+        &client,
+        &mut cache,
+        sample(),
+        64,
+        |_, _| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.labeled, 3);
+    assert_eq!(report.unlabeled, 0);
+    assert_eq!(report.stage_counts.get("rules"), Some(&2));
+    assert_eq!(report.stage_counts.get("embedding:embed-model"), Some(&1));
+
+    let e2 = log.events.iter().find(|e| e.id == "e2").unwrap();
+    let by = e2
+        .attributes
+        .iter()
+        .find(|a| a.name == "substanceBy")
+        .unwrap();
+    assert_eq!(by.value, AttrValue::String("embedding:embed-model".into()));
+    let label = e2
+        .attributes
+        .iter()
+        .find(|a| a.name == "substance")
+        .unwrap();
+    assert_eq!(label.value, AttrValue::String("substantive".into()));
+}
+
+#[test]
+fn ambiguous_rule_matches_fall_through() {
+    let mut task = rules_task(r#"["rules"]"#);
+    // "thanks!" now matches both labels' patterns → ambiguous → unlabeled
+    task.patterns
+        .insert("substantive".into(), vec!["(?i)thanks".into()]);
+    let client = ChatClient::new(&NeverCalled, "http://fake/v1", "unused-model");
     let mut cache = Cache::default();
     let (_, report) = annotate(&task, &client, &mut cache, sample(), 64, |_, _| {}).unwrap();
     assert_eq!(report.labeled, 0);
