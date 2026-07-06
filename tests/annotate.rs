@@ -172,3 +172,136 @@ fn unparseable_answers_leave_events_unlabeled() {
         .iter()
         .all(|e| e.attributes.iter().all(|a| a.name != "substance")));
 }
+
+/// Embedding transport: "thanks"-ish texts embed near [1,0], technical texts
+/// near [0,1] — regardless of length, unlike a prompted model distracted by
+/// a gratitude opener.
+struct FakeEmbedder;
+
+impl HttpPost for &FakeEmbedder {
+    fn post(&self, url: &str, body: &serde_json::Value) -> Result<(u16, String), ClientError> {
+        assert!(url.ends_with("/embeddings"), "{url}");
+        let inputs = body["input"].as_array().unwrap();
+        let data: Vec<serde_json::Value> = inputs
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let text = text.as_str().unwrap();
+                let vector = if text.to_lowercase().contains("thanks") && text.len() < 40 {
+                    [1.0, 0.1]
+                } else {
+                    [0.1, 1.0]
+                };
+                serde_json::json!({"index": index, "embedding": vector})
+            })
+            .collect();
+        Ok((200, serde_json::json!({"data": data}).to_string()))
+    }
+}
+
+fn embedding_task() -> Task {
+    serde_json::from_str(
+        r#"{
+          "name": "substance-emb",
+          "target": { "eventType": "comment", "attr": "body" },
+          "labels": ["substantive", "social"],
+          "method": "embedding",
+          "examples": {
+            "social": ["thanks!", "thanks a lot"],
+            "substantive": ["here is a stack trace", "the flag breaks on symlinks"]
+          },
+          "writeAttr": "substance"
+        }"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn embedding_mode_labels_by_nearest_example() {
+    let client = ChatClient::new(&FakeEmbedder, "http://fake/v1", "embed-model");
+    let mut cache = Cache::default();
+    let (log, report) = annotate(
+        &embedding_task(),
+        &client,
+        &mut cache,
+        sample(),
+        64,
+        |_, _| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.labeled, 3);
+    assert_eq!(report.label_counts.get("social"), Some(&2));
+    assert_eq!(report.label_counts.get("substantive"), Some(&1));
+    let e1 = log.events.iter().find(|e| e.id == "e1").unwrap();
+    let by = e1
+        .attributes
+        .iter()
+        .find(|a| a.name == "substanceBy")
+        .unwrap();
+    assert_eq!(by.value, AttrValue::String("embedding:embed-model".into()));
+}
+
+#[test]
+fn embedding_mode_below_threshold_stays_unlabeled() {
+    /// Everything embeds orthogonal to every prototype.
+    struct Orthogonal;
+    impl HttpPost for &Orthogonal {
+        fn post(&self, _url: &str, body: &serde_json::Value) -> Result<(u16, String), ClientError> {
+            let inputs = body["input"].as_array().unwrap();
+            // prototypes come first in one call, texts in another; give
+            // prototypes [1,0,0] and texts [0,0,1] by content
+            let data: Vec<serde_json::Value> = inputs
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    let vector = if text.as_str().unwrap().starts_with("proto") {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    };
+                    serde_json::json!({"index": index, "embedding": vector})
+                })
+                .collect();
+            Ok((200, serde_json::json!({"data": data}).to_string()))
+        }
+    }
+
+    let mut task = embedding_task();
+    task.examples = [
+        ("social".to_owned(), vec!["proto social".to_owned()]),
+        ("substantive".to_owned(), vec!["proto tech".to_owned()]),
+    ]
+    .into_iter()
+    .collect();
+    let client = ChatClient::new(&Orthogonal, "http://fake/v1", "embed-model");
+    let mut cache = Cache::default();
+    let (_, report) = annotate(&task, &client, &mut cache, sample(), 64, |_, _| {}).unwrap();
+    assert_eq!(report.labeled, 0);
+    assert_eq!(report.unlabeled, 3);
+}
+
+#[test]
+fn changing_examples_invalidates_the_cache() {
+    let client = ChatClient::new(&FakeEmbedder, "http://fake/v1", "embed-model");
+    let mut cache = Cache::default();
+    annotate(
+        &embedding_task(),
+        &client,
+        &mut cache,
+        sample(),
+        64,
+        |_, _| {},
+    )
+    .unwrap();
+    let entries_before = cache.labels.len();
+
+    let mut task = embedding_task();
+    task.examples
+        .get_mut("substantive")
+        .unwrap()
+        .push("thanks for thinking about this, but the flag is broken".to_owned());
+    annotate(&task, &client, &mut cache, sample(), 64, |_, _| {}).unwrap();
+    // new context → new keys; the old entries stay but are not reused
+    assert!(cache.labels.len() > entries_before);
+}

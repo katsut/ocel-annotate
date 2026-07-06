@@ -30,6 +30,20 @@ a recipe step like `{"dropEventsWhere": {"eventType": "comment", "attr":
 as any hand-written rule, so swapping rules for a model changes nothing
 downstream.
 
+## Two backends
+
+- **`"method": "chat"`** (default): prompted batches against a chat model.
+  Flexible, but every batch costs a full generation — fine for thousands of
+  texts, not for bulk runs.
+- **`"method": "embedding"`**: nearest labeled example by embedding
+  similarity. Provide `examples` (a few prototype texts per label) and an
+  optional `minSimilarity` (default 0.7); texts below the threshold stay
+  unlabeled. One cheap vector call per batch — hundreds of texts classify in
+  seconds, and **correcting a mistake means adding the misclassified text as
+  an example of the right label**: the fix is data, not a prompt tweak.
+  Any embedding model served by the endpoint works (e.g. `bge-m3` on Ollama
+  for multilingual text).
+
 ## Design rules
 
 - **Local first**: the endpoint is OpenAI-compatible and defaults to
